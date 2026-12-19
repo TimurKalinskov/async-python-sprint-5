@@ -1,327 +1,96 @@
-# Проектное задание пятого спринта
+# Async file storage with FastAPI, PostgreSQL and S3
 
-Спроектировать и разработать файловое хранилище, которое позволяет хранить различные типы файлов - документы, фотографии, другие данные.
+This project implements the backend of a personal file store. A client creates an account, obtains a bearer token, uploads files and searches the resulting catalog. Downloads can stream a single object or combine a group of objects into a ZIP archive.
 
-Кроме этого, выберите и реализуйте из списка дополнительные требования. У каждого требования есть определённая сложность, от которой зависит количество баллов. Необходимо выбрать такое количество заданий, чтобы общая сумма баллов больше или равна 2. Выбор заданий никак не ограничен: можно выбрать все простые или одно среднее и два простых, или одно продвинутое, или решить все.
+The main design question is where each kind of data belongs. PostgreSQL holds users and searchable file metadata. An S3-compatible bucket holds the bytes. A file listing can therefore run entirely in SQL, while the download handler streams the selected objects from storage.
 
-## Описание задания
+> **Development status**  
+> Use a dedicated test bucket and disposable accounts. The object key and database uniqueness constraint use the path alone. Uploading the same path again can replace data, including across accounts. Use a single test user per bucket until object keys and database constraints are scoped to the owner.
 
-Реализовать **http-сервис**, который обрабатывает поступающие запросы. Сервер стартует по адресу `http://127.0.0.1:8080`.
+## Request lifecycle
 
-<details>
-<summary> Список необходимых эндпойнтов </summary>
+1. [Registration and login](src/api/v1/auth.py) accept a username and password. The service hashes passwords with bcrypt and signs a JWT with the user's UUID, username and an expiry time. Both endpoints return `access_token`. Protected routes use `Authorization: Bearer <token>`.
+2. [The upload handler](src/api/v1/files.py) accepts multipart fields `path` and `file_bytes`. A trailing slash appends the uploaded filename. An explicit path assigns a name. The handler puts the object in S3, then inserts or updates its metadata in PostgreSQL.
+3. [File queries](src/services/file.py) read the catalog. List and download operations filter by account. Search accepts a path prefix, extension, text or a PostgreSQL regular expression. It searches metadata, without scanning object contents.
+4. [The download service](src/services/s3_files/download.py) reads chunks from S3. A single path or UUID selects a file. A path ending in `/` selects a prefix and returns an archive. `zipped=true` wraps a single file in a ZIP. Leave that flag off for a directory request.
 
-1. Статус активности связанных сервисов
+## Configure a local stack
 
-```
-GET /ping
-```
-Получить информацию о времени доступа ко всем связанным сервисам, например, к БД, кэшам, примонтированным дискам, etc.
+The [Compose stack](docker-compose.yml) runs PostgreSQL 15, a Python 3.11 application under Gunicorn with a Uvicorn worker, and Nginx. **Object storage runs separately.** Provision a disposable bucket before trying real uploads. The default endpoint is Yandex Object Storage. Set `S3_ENDPOINT` to use another compatible HTTPS endpoint accessible from the web container.
 
-**Response**
-```json
-{
-    "db": 1.27,
-    "cache": 1.89,
-    ...
-    "service-N": 0.56
-}
+From the repository root, keep the configuration out of Git and the build context. These commands assume a fresh checkout and a POSIX shell. Compose passes the file to the containers at runtime.
+
+```sh
+printf '\n/src/.env\n' >> .git/info/exclude
+printf '\nsrc/.env\n' >> .dockerignore
+cp -n src/.env.example src/.env
 ```
 
-2. Регистрация пользователя.
+Edit `src/.env` before starting the services. [AppSettings](src/core/config.py) and [the example](src/.env.example) supply the available fields. Replace example values with local ones.
 
-```
-POST /register
-```
-Регистрация нового пользователя. Запрос принимает на вход логин и пароль для создания новой учетной записи.
+| Group | Settings and constraints |
+| --- | --- |
+| PostgreSQL | Set `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB`. Use an async DSN such as `postgresql+asyncpg://files:replace_me@db:5432/files` for `DATABASE_DSN`, matching those three values. |
+| Tokens | Set a fresh random `JWT_SECRET`, `JWT_ALGORITHM=HS256` and `TOKEN_LIFETIME` in seconds. The code defaults to 600 seconds. The example uses 6000. |
+| Object storage | Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `S3_BUCKET` and optionally `S3_ENDPOINT`. Use credentials restricted to the test bucket. |
+| Upload limit | `MAX_SIZE_FILE` defaults to 104857600 bytes (100 MiB). [The middleware](src/main.py) applies to the upload route. The proxy also has its own request limit. |
+| Host ports | `DOCKER_WEB_PORT` and `DOCKER_POSTGRES_PORT` default to 8080 and 5432. Nginx binds port 80. The internal API port stays 8080. |
 
+For the inspection endpoint, place a harmless object named `for_ping.txt` at the bucket root and allow the service to read that object's ACL. [The probe](src/api/v1/inspect.py) checks this specific object as well as running a PostgreSQL version query. A missing object or unsupported ACL operation can fail the probe even when ordinary uploads work.
 
-3. Авторизация пользователя.
-
-```
-POST /auth
-```
-Запрос принимает на вход логин и пароль учетной записи и возвращает авторизационный токен. Далее все запросы проверяют наличие токена в заголовках - `Authorization: Bearer <token>`
-
-
-4. Информация о загруженных файлах
-
-```
-GET /files/list
-```
-Вернуть информацию о ранее загруженных файлах. Доступно только авторизованному пользователю.
-
-**Response**
-```json
-{
-    "account_id": "AH4f99T0taONIb-OurWxbNQ6ywGRopQngc",
-    "files": [
-          {
-            "id": "a19ad56c-d8c6-4376-b9bb-ea82f7f5a853",
-            "name": "notes.txt",
-            "created_ad": "2020-09-11T17:22:05Z",
-            "path": "/homework/test-fodler/notes.txt",
-            "size": 8512,
-            "is_downloadable": true
-          },
-        ...
-          {
-            "id": "113c7ab9-2300-41c7-9519-91ecbc527de1",
-            "name": "tree-picture.png",
-            "created_ad": "2019-06-19T13:05:21Z",
-            "path": "/homework/work-folder/environment/tree-picture.png",
-            "size": 1945,
-            "is_downloadable": true
-          }
-    ]
-}
+```sh
+docker compose --env-file src/.env up --build -d
+docker compose --env-file src/.env logs web
 ```
 
+The web container waits five seconds, runs Alembic migrations and starts Gunicorn. If PostgreSQL takes longer, inspect the database logs before restarting the web service. Open [Swagger UI](http://localhost:8080/api/docs) or [the OpenAPI schema](http://localhost:8080/api/docs.json) on the default port.
 
-5. Загрузить файл в хранилище
+## Upload and retrieve one file
 
-```
-POST /files/upload
-```
-Метод загрузки файла в хранилище. Доступно только авторизованному пользователю.
-Для загрузки заполняется полный путь до файла, в который будет загружен/переписан загружаемый файл. Если нужные директории не существуют, то они будут созданы автоматически.
-Так же, есть возможность указать путь до директории. В этом случае имя создаваемого файла будет создано в соответствии с текущим передаваемым именем файла.
+These commands use a POSIX shell, curl and Python 3. Use a new disposable username for the first run. For an existing account, change `register` to `login`. Replace the sample password only with a test value.
 
-**Request parameters**
-```
-{
-    "path": <full-path-to-save-file>||<path-to-folder>,
-}
-```
-**Response**
-```json
-{
-    "id": "a19ad56c-d8c6-4376-b9bb-ea82f7f5a853",
-    "name": "notes.txt",
-    "created_ad": "2020-09-11T17:22:05Z",
-    "path": "/homework/test-fodler/notes.txt",
-    "size": 8512,
-    "is_downloadable": true
-}
+```sh
+api=http://localhost:8080/api/v1
+token=$(curl -fsS "$api/auth/register" -H 'Content-Type: application/json' \
+  -d '{"username":"demo_reader","password":"demo-only-42"}' \
+  | python -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+auth="Authorization: Bearer $token"
+printf 'file storage demo\n' > sample.txt
+curl -fsS "$api/files/upload" -H "$auth" \
+  -F 'path=demo_reader/notes/' -F 'file_bytes=@sample.txt'
+curl -fsS "$api/files/list?skip=0&limit=10" -H "$auth"
+curl -fsS "$api/files/search?extension=txt&query=sample&order_by=name" -H "$auth"
+curl -fsS "$api/files/download?path=demo_reader/notes/sample.txt" \
+  -H "$auth" -o retrieved.txt
+cmp sample.txt retrieved.txt
+curl -fsS "$api/files/download?path=demo_reader/notes/" -H "$auth" -o notes.zip
 ```
 
+A successful upload returns `201` and a metadata record. The listing wraps records in `files`, while search returns `matches`. A silent `cmp` means the downloaded bytes match. If the token expires, log in again and rebuild the authorization header.
 
-6. Скачать загруженный файл
+## API reference
 
-```
-GET /files/download
-```
-Скачивание ранее загруженного файла. Доступно только авторизованному пользователю.
+Paths are relative to `/api/v1`.
 
-**Path parameters**
-```
-/?path=<path-to-file>||<file-meta-id>
-```
-Возможность скачивания есть как по переданному пути до файла, так и по идентификатору.
+| Method and route | Inputs and behavior |
+| --- | --- |
+| `POST /auth/register` | JSON credentials. Duplicate usernames return `400`. |
+| `POST /auth/login` | Same JSON. Unknown user returns `404` and incorrect password returns `403`. |
+| `GET /files/list` | `skip` and `limit` default to 0 and 100. |
+| `POST /files/upload` | Multipart upload. Use a relative object path without a leading slash. |
+| `GET /files/download` | Required `path` and optional `zipped`. A missing file returns `404`. |
+| `GET /files/search` | `path`, `extension`, `query`, `is_regex`, `order_by` and `limit`. Supported sort fields include `name`, `size` and `created_at`. |
+| `GET /inspect/ping` | Authenticated database and bucket timings. |
 
+## Tests and open issues
 
-</details>
+Use a disposable database server. [pytest.ini](src/pytest.ini) selects `postgres_test` and the [database fixture](src/tests/db_utils.py) drops and recreates its target. [The tests](src/tests/test_api.py) check authentication, uploads, listings, download bytes, ZIP structure and search. They mock object transfers, so a separate round trip against a real test bucket remains important.
 
-
-## Дополнительные требования (отметьте выбранные пункты):
-
-- [X] (2 балла) Добавление возможности скачивания в архиве
-
-<details>
-<summary> Описание изменений </summary>
-
-```
-GET /files/download
-```
-Path-параметр расширяется дополнительным параметром - `compression_type`. Доступно только авторизованному пользователю.
-
-Дополнительно в `path` можно указать как путь до директории, так и его **UUID**. При скачивании директории будут скачиваться все файлы, находящиеся в нем.
-
-**Path parameters**
-```
-/?path=[<path-to-file>||<file-meta-id>||<path-to-folder>||<folder-meta-id>] & compression_type"=[zip||tar||7z]
-```
-</details>
-
-- [ ] (2 балла) Добавление информация об использовании пользователем дискового пространства.
-
-<details>
-<summary> Описание изменений </summary>
-
-```
-GET /user/status
-```
-Вернуть информацию о статусе использования дискового пространства и ранее загруженных файлах. Доступно только авторизованному пользователю.
-
-**Response**
-```json
-{
-    "account_id": "taONIb-OurWxbNQ6ywGRopQngc",
-    "info": {
-        "root_folder_id": "19f25-3235641",
-        "home_folder_id": "19f25-3235641"
-    },
-    "folders": [
-        "root": {
-            "allocated": "1000000",
-            "used": "395870",
-            "files": 89
-        },
-        "home": {
-            "allocated": "1590",
-            "used": "539",
-            "files": 19
-        },
-        ...,
-        "folder-188734": {
-            "allocated": "300",
-            "used": "79",
-            "files": 2
-      }
-    ]
-}
-```
-</details>
-
-
-- [X] (3 балла) Добавление возможности поиска файлов по заданным параметрам
-
-<details>
-<summary> Описание изменений </summary>
-
-```
-POST /files/search
-```
-Вернуть информацию о загруженных файла в по заданным параметрам. Доступно только авторизованному пользователю.
-
-**Request**
-```json
-{
-    "options": {
-        "path": <folder-id-to-search>,
-        "extension": <file-extension>,
-        "order_by": <field-to-order-search-result>,
-        "limit": <max-number-of-results>
-    },
-    "query": "<any-text||regex>"
-}
+```sh
+docker compose --env-file src/.env exec web python -m pytest -v tests
+docker compose --env-file src/.env down
 ```
 
-**Response**
-```json
-{
-    "mathes": [
-          {
-            "id": "113c7ab9-2300-41c7-9519-91ecbc527de1",
-            "name": "tree-picture.png",
-            "created_ad": "2019-06-19T13:05:21Z",
-            "path": "/homework/work-folder/environment/tree-picture.png",
-            "size": 1945,
-            "is_downloadable": true
-          },
-        ...
-    ]
-}
-```
-</details>
+The stack keeps its named database volume and does not remove external bucket objects. There is no file deletion endpoint. The stored size currently comes from the multipart request's `Content-Length` and may include form overhead. Storage writes and database commits are separate, so a failed metadata write can leave an object behind. The next steps are per-account object keys, a test of ownership across two accounts, explicit cleanup on failed writes and measuring the actual file size.
 
-- [ ] (4 балла) Поддержка версионирования изменений файлов
-
-<details>
-<summary> Описание изменений </summary>
-
-```
-POST /files/revisions
-```
-Вернуть информацию о изменениях файла по заданным параметрам. Доступно только авторизованному пользователю.
-
-**Request**
-```json
-{
-    "path": <path-to-file>||<file-meta-id>,
-    "limit": <max-number-of-results>
-}
-```
-
-**Response**
-```json
-{
-    "revisions": [
-          {
-            "id": "b1863132-5db6-44fe-9d34-b944ab06ad81",
-            "name": "presentation.pptx",
-            "created_ad": "2020-09-11T17:22:05Z",
-            "path": "/homework/learning/presentation.pptx",
-            "size": 3496,
-            "is_downloadable": true,
-            "rev_id": "676ffc2a-a9a5-47f6-905e-99e024ca8ac8",
-            "hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "modified_at": "2020-09-21T05:13:49Z"
-          },
-        ...
-    ]
-}
-```
-</details>
-
-## Требования к решению
-
-1. В качестве СУБД используйте PostgreSQL не ниже 10 версии.
-2. Опишите [docker-compose](docker-compose.yml) для разработки и локального тестирования сервисов.
-3. Используйте концепции ООП.
-4. Предусмотрите обработку исключительных ситуаций.
-5. Приведите стиль кода в соответствие pep8, flake8, mypy.
-6. Логируйте результаты действий.
-7. Покройте написанный код тестами.
-
-
-## Рекомендации к решению
-
-1. За основу можно взять реализацию проекта 4 спринта.
-2. Разрешено использовать готовые библиотеки и пакеты, например, для авторизации. Для поиска можно использовать [сервис openbase](https://openbase.com/categories/python), [PyPi](https://pypi.org/) или на [GitHub](https://github.com/search?).
-3. Используйте **in-memory-db** для кэширования данных.
-4. Для скачивания файлов можно использовать возможности сервера отдачи статики, для хранения - облачное объектное хранилище (s3).
-
-
-## Запуск проекта
-
-1. Создайте файл `.env` в папке `src`:
-```shell
-touch ./src/.env
-```
-2. Пропишите в этом файле переменные окружения по примеру .env.example:
-```shell
-nano ./src/.env
-```
-
-```text
-# Database
-POSTGRES_USER=<имя пользователя базы данных>
-POSTGRES_PASSWORD=<пароль пользователя базы данных>
-POSTGRES_DB=<название базы данных>
-DOCKER_POSTGRES_PORT=<порт для подключения к базе данных>
-DATABASE_DSN=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
-
-# Auth
-JWT_SECRET=<секретное слово для токена>
-JWT_ALGORITHM=<алгоритм для токена (по умолчанию, HS256)>
-TOKEN_LIFETIME=<время жизни токена в секундах>
-
-# S3
-AWS_ACCESS_KEY_ID=<KEY ID для файлового хранилища>
-AWS_SECRET_ACCESS_KEY=<ключ доступа для файлового хранилища>
-S3_BUCKET=<название бакета>
-```
-<details>
-<summary> Также можно прописать другие переменные </summary>
-
-```
-APP_TITLE=<заголовок приложения>
-ECHO_QUERIES=<True или False (выводить в логах запросы к базе данных)>
-```
-</details>
-
-3. Запустите docker-compose
-```shell
-docker-compose up --build
-```
+[Original Sprint 5 assignment in Russian](https://github.com/TimurKalinskov/async-python-sprint-5/blob/ded8e69f69d0a161dffc8b2d3ed56dc3de93c18b/README.md)
